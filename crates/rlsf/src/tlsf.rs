@@ -263,28 +263,36 @@ impl<'pool, FLBitmap: BinInteger, SLBitmap: BinInteger, const FLLEN: usize, cons
     } else {
         panic!("`SLLEN` is not power of two")
     };
+    
+    const SMALL_BLOCK_SIZE: usize=GRANULARITY*SLLEN;
+    const FL_OFFSET: usize=if Self::SLI > 0{
+        Self::SLI as usize - 1
+    }else{
+        0
+    };
 
     /// Find the free block list to store a free block of the specified size.
     #[inline]
     fn map_floor(size: usize) -> Option<(usize, usize)> {
         debug_assert!(size >= GRANULARITY);
         debug_assert!(size % GRANULARITY == 0);
+
         let fl = usize::BITS - GRANULARITY_LOG2 - 1 - size.leading_zeros();
-
-        // The shift amount can be negative, and rotation lets us handle both
-        // cases without branching. Underflowed digits can be simply masked out
-        // in `map_floor`.
-        let sl = size.rotate_right((fl + GRANULARITY_LOG2).wrapping_sub(Self::SLI));
-
-        // The most significant one of `size` should be now at `sl[SLI]`
-        debug_assert!(((sl >> Self::SLI) & 1) == 1);
-
-        // `fl` must be in a valid range
         if fl as usize >= FLLEN {
             return None;
         }
 
-        Some((fl as usize, sl & (SLLEN - 1)))
+        if size < Self::SMALL_BLOCK_SIZE {
+            return Some((0, size / GRANULARITY));
+        }
+
+        let sl = size.rotate_right(
+            (fl + GRANULARITY_LOG2).wrapping_sub(Self::SLI)
+        );
+
+        debug_assert!(((sl >> Self::SLI) & 1) == 1);
+
+        Some((fl as usize - Self::FL_OFFSET,sl & (SLLEN - 1),))
     }
 
     /// Find the first free block list whose every item is at least as large
@@ -293,28 +301,33 @@ impl<'pool, FLBitmap: BinInteger, SLBitmap: BinInteger, const FLLEN: usize, cons
     fn map_ceil(size: usize) -> Option<(usize, usize)> {
         debug_assert!(size >= GRANULARITY);
         debug_assert!(size % GRANULARITY == 0);
+
         let mut fl = usize::BITS - GRANULARITY_LOG2 - 1 - size.leading_zeros();
 
-        // The shift amount can be negative, and rotation lets us handle both
-        // cases without branching.
-        let mut sl = size.rotate_right((fl + GRANULARITY_LOG2).wrapping_sub(Self::SLI));
+        // Linear mapping for small blocks.
+        if size < Self::SMALL_BLOCK_SIZE {
+            if fl as usize >= FLLEN {
+                return None;
+            }
+            return Some((0, size / GRANULARITY));
+        }
 
-        // The most significant one of `size` should be now at `sl[SLI]`
+        // Original logarithmic mapping for large blocks.
+        let mut sl = size.rotate_right(
+            (fl + GRANULARITY_LOG2).wrapping_sub(Self::SLI)
+        );
+
         debug_assert!(((sl >> Self::SLI) & 1) == 1);
 
-        // Underflowed digits appear in `sl[SLI + 1..USIZE-BITS]`. They should
-        // be rounded up
-        sl = (sl & (SLLEN - 1)) + (sl >= (1 << (Self::SLI + 1))) as usize;
-
-        // if sl[SLI] { fl += 1; sl = 0; }
+        // Round up to the next suitable size class.
+        sl = (sl & (SLLEN - 1))+(sl >= (1 << (Self::SLI + 1))) as usize;
         fl += (sl >> Self::SLI) as u32;
 
-        // `fl` must be in a valid range
         if fl as usize >= FLLEN {
             return None;
         }
 
-        Some((fl as usize, sl & (SLLEN - 1)))
+        Some((fl as usize - Self::FL_OFFSET,sl & (SLLEN - 1),))
     }
 
     const MAX_MAP_CEIL_AND_UNMAP_INPUT: usize = {
@@ -342,7 +355,9 @@ impl<'pool, FLBitmap: BinInteger, SLBitmap: BinInteger, const FLLEN: usize, cons
         if size > Self::MAX_MAP_CEIL_AND_UNMAP_INPUT {
             return None;
         }
-
+        if size < Self::SMALL_BLOCK_SIZE{
+            return Some(size);
+        }
         let fl = usize::BITS - GRANULARITY_LOG2 - 1 - size.leading_zeros();
 
         let list_min_size = if GRANULARITY_LOG2 < Self::SLI && fl < Self::SLI - GRANULARITY_LOG2 {
@@ -1624,3 +1639,75 @@ impl BlockInfo<'_> {
 
 #[cfg(test)]
 mod tests;
+mod linear_mapping_tests {
+    use super::*;
+
+    type TestTlsf = Tlsf<'static, u32, u32, 28, 32>;
+
+    #[test]
+    fn test_small_block_mapping() {
+        for i in 1..32 {
+            let size = i * GRANULARITY;
+
+            assert_eq!(
+                TestTlsf::map_floor(size),
+                Some((0, i))
+            );
+
+            assert_eq!(
+                TestTlsf::map_ceil(size),
+                Some((0, i))
+            );
+
+            assert_eq!(
+                TestTlsf::map_ceil_and_unmap(size),
+                Some(size)
+            );
+        }
+    }
+
+    #[test]
+    fn test_linear_mapping_boundary() {
+        let threshold = GRANULARITY * 32;
+
+        assert_eq!(
+            TestTlsf::map_floor(threshold - GRANULARITY),
+            Some((0, 31))
+        );
+
+        assert_eq!(
+            TestTlsf::map_floor(threshold),
+            Some((1, 0))
+        );
+
+        assert_eq!(
+            TestTlsf::map_ceil(threshold),
+            Some((1, 0))
+        );
+
+        assert_eq!(
+            TestTlsf::map_floor(threshold * 2),
+            Some((2, 0))
+        );
+    }
+
+    #[test]
+    fn test_large_block_rounding() {
+        let size = GRANULARITY * 65;
+
+        assert_eq!(
+            TestTlsf::map_floor(size),
+            Some((2, 0))
+        );
+
+        assert_eq!(
+            TestTlsf::map_ceil(size),
+            Some((2, 1))
+        );
+
+        assert_eq!(
+            TestTlsf::map_ceil_and_unmap(size),
+            Some(GRANULARITY * 66)
+        );
+    }
+}
