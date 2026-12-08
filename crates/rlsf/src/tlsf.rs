@@ -68,24 +68,24 @@ use crate::{
 ///
 /// The maximum block size is `(GRANULARITY << FLLEN) - GRANULARITY`.
 #[derive(Debug)]
-pub struct Tlsf<'pool, FLBitmap, SLBitmap, const FLLEN: usize, const SLLEN: usize> {
+pub struct Tlsf<'pool, FLBitmap, SLBitmap, const FLLEN: usize, const SLLEN: usize, const ROWS: usize=FLLEN> {
     fl_bitmap: FLBitmap,
     /// `sl_bitmap[fl].get_bit(sl)` is set iff `first_free[fl][sl].is_some()`
-    sl_bitmap: [SLBitmap; FLLEN],
-    first_free: [[Option<NonNull<FreeBlockHdr>>; SLLEN]; FLLEN],
+    sl_bitmap: [SLBitmap; ROWS],
+    first_free: [[Option<NonNull<FreeBlockHdr>>; SLLEN]; ROWS],
     _phantom: PhantomData<&'pool ()>,
 }
 
 // Safety: All memory block headers directly or indirectly referenced by a
 //         particular instance of `Tlsf` are logically owned by that `Tlsf` and
 //         have no interior mutability, so these are safe.
-unsafe impl<FLBitmap, SLBitmap, const FLLEN: usize, const SLLEN: usize> Send
-    for Tlsf<'_, FLBitmap, SLBitmap, FLLEN, SLLEN>
+unsafe impl<FLBitmap, SLBitmap, const FLLEN: usize, const SLLEN: usize, const ROWS: usize> Send
+    for Tlsf<'_, FLBitmap, SLBitmap, FLLEN, SLLEN, ROWS>
 {
 }
 
-unsafe impl<FLBitmap, SLBitmap, const FLLEN: usize, const SLLEN: usize> Sync
-    for Tlsf<'_, FLBitmap, SLBitmap, FLLEN, SLLEN>
+unsafe impl<FLBitmap, SLBitmap, const FLLEN: usize, const SLLEN: usize, const ROWS: usize> Sync
+    for Tlsf<'_, FLBitmap, SLBitmap, FLLEN, SLLEN, ROWS>
 {
 }
 
@@ -192,30 +192,30 @@ impl UsedBlockPad {
     }
 }
 
-impl<FLBitmap: BinInteger, SLBitmap: BinInteger, const FLLEN: usize, const SLLEN: usize> Default
-    for Tlsf<'_, FLBitmap, SLBitmap, FLLEN, SLLEN>
+impl<FLBitmap: BinInteger, SLBitmap: BinInteger, const FLLEN: usize, const SLLEN: usize, const ROWS: usize> Default
+    for Tlsf<'_, FLBitmap, SLBitmap, FLLEN, SLLEN, ROWS>
 {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl<FLBitmap: BinInteger, SLBitmap: BinInteger, const FLLEN: usize, const SLLEN: usize>
-    ConstDefault for Tlsf<'_, FLBitmap, SLBitmap, FLLEN, SLLEN>
+impl<FLBitmap: BinInteger, SLBitmap: BinInteger, const FLLEN: usize, const SLLEN: usize, const ROWS: usize>
+    ConstDefault for Tlsf<'_, FLBitmap, SLBitmap, FLLEN, SLLEN, ROWS>
 {
     const DEFAULT: Self = Self::new();
 }
 
-impl<'pool, FLBitmap: BinInteger, SLBitmap: BinInteger, const FLLEN: usize, const SLLEN: usize>
-    Tlsf<'pool, FLBitmap, SLBitmap, FLLEN, SLLEN>
+impl<'pool, FLBitmap: BinInteger, SLBitmap: BinInteger, const FLLEN: usize, const SLLEN: usize, const ROWS: usize>
+    Tlsf<'pool, FLBitmap, SLBitmap, FLLEN, SLLEN, ROWS>
 {
     /// Construct an empty pool.
     #[inline]
     pub const fn new() -> Self {
         Self {
             fl_bitmap: FLBitmap::ZERO,
-            sl_bitmap: [SLBitmap::ZERO; FLLEN],
-            first_free: [[None; SLLEN]; FLLEN],
+            sl_bitmap: [SLBitmap::ZERO; ROWS],
+            first_free: [[None; SLLEN]; ROWS],
             _phantom: {
                 let () = Self::VALID;
                 PhantomData
@@ -236,6 +236,12 @@ impl<'pool, FLBitmap: BinInteger, SLBitmap: BinInteger, const FLLEN: usize, cons
         }
         if SLLEN == 0 {
             panic!("`SLLEN` must not be zero");
+        }
+        if ROWS==0 || ROWS>FLLEN{
+            panic!("invalid ROWS");
+        }
+        if ROWS<FLLEN.saturating_sub(Self::FL_OFFSET){
+            panic!("insufficient rows");
         }
         if (FLBitmap::BITS as u128) < FLLEN as u128 {
             panic!("`FLBitmap` should contain at least `FLLEN` bits");
@@ -901,7 +907,7 @@ impl<'pool, FLBitmap: BinInteger, SLBitmap: BinInteger, const FLLEN: usize, cons
 
         // Search in range `(fl, sl..SLLEN)`
         sl = self.sl_bitmap[fl].bit_scan_forward(sl as u32) as usize;
-        if sl < SLLEN {
+        if sl<SLLEN {
             debug_assert!(self.sl_bitmap[fl].get_bit(sl as u32));
 
             return Some((fl, sl));
@@ -909,7 +915,7 @@ impl<'pool, FLBitmap: BinInteger, SLBitmap: BinInteger, const FLLEN: usize, cons
 
         // Search in range `(fl + 1.., ..)`
         fl = self.fl_bitmap.bit_scan_forward(fl as u32 + 1) as usize;
-        if fl < FLLEN {
+        if fl < ROWS {
             debug_assert!(self.fl_bitmap.get_bit(fl as u32));
 
             sl = self.sl_bitmap[fl].trailing_zeros() as usize;
@@ -1642,7 +1648,8 @@ mod tests;
 mod linear_mapping_tests {
     use super::*;
 
-    type TestTlsf = Tlsf<'static, u32, u32, 28, 32>;
+    type TestTlsf=Tlsf<'static,u32,u32,28,32,24>;
+    type OriginalTlsf=Tlsf<'static,u32,u32,28,32>;
 
     #[test]
     fn test_small_block_mapping() {
@@ -1709,5 +1716,44 @@ mod linear_mapping_tests {
             TestTlsf::map_ceil_and_unmap(size),
             Some(GRANULARITY * 66)
         );
+    }
+    #[test]
+    fn test_metadata_size(){
+        let original=core::mem::size_of::<OriginalTlsf>();
+        let optimized=core::mem::size_of::<TestTlsf>();
+
+        let saved=4*(32*core::mem::size_of::<usize>()+4);
+
+        assert_eq!(original-optimized,saved);
+    }
+
+    #[test]
+    fn test_pool_capacity(){
+        assert_eq!(OriginalTlsf::MAX_POOL_SIZE,TestTlsf::MAX_POOL_SIZE);
+
+        let size=GRANULARITY*(1usize<<27);
+
+        if usize::BITS==64{
+            assert_eq!(TestTlsf::map_floor(size),Some((23,0)));
+            assert_eq!(TestTlsf::map_ceil(size),Some((23,0)));
+        }
+    }
+    #[test]
+    fn test_compact_alloc(){
+        use core::alloc::Layout;
+        use core::mem::MaybeUninit;
+
+        let mut pool=[MaybeUninit::<u8>::uninit();16384];
+        let mut tlsf=TestTlsf::new();
+        tlsf.insert_free_block(&mut pool);
+
+        for size in [8,32,64,128,512,992,1024,2048,4096]{
+            let layout=Layout::from_size_align(size,8).unwrap();
+            let ptr=tlsf.allocate(layout).unwrap();
+
+            unsafe{
+                tlsf.deallocate(ptr,layout.align());
+            }
+        }
     }
 }
