@@ -222,7 +222,36 @@ impl<'pool, FLBitmap: BinInteger, SLBitmap: BinInteger, const FLLEN: usize, cons
             },
         }
     }
+    pub fn new_in_pool(pool: &'pool mut [MaybeUninit<u8>]) -> Option<&'pool mut Self>{
+        let start=pool.as_mut_ptr() as usize;
+        let align=mem::align_of::<Self>();
 
+        let offset=start.wrapping_neg()&(align-1);
+        let metadata_end=offset.checked_add(mem::size_of::<Self>())?;
+
+        if metadata_end>pool.len(){
+            return None;
+        }
+
+        let (metadata,remaining)=pool.split_at_mut(metadata_end);
+
+        let ptr=unsafe{
+            metadata.as_mut_ptr().add(offset).cast::<Self>()
+        };
+
+        let tlsf=unsafe{
+            ptr.write(Self::new());
+            &mut *ptr
+        };
+
+        let block=NonNull::new(remaining as *mut [MaybeUninit<u8>] as *mut [u8])?;
+
+        unsafe{
+            tlsf.insert_free_block_ptr(block)?;
+        }
+
+        Some(tlsf)
+    }
     // For testing
     #[allow(dead_code)]
     const FLLEN: usize = FLLEN;
@@ -1755,5 +1784,49 @@ mod linear_mapping_tests {
                 tlsf.deallocate(ptr,layout.align());
             }
         }
+    }
+    #[test]
+    fn test_in_pool_metadata(){
+        let mut pool=[MaybeUninit::<u8>::uninit();65536];
+
+        let start=pool.as_mut_ptr() as usize;
+        let end=start+pool.len();
+
+        let tlsf=Tlsf::<u32,u32,28,32,24>::new_in_pool(&mut pool).unwrap();
+
+        let addr=tlsf as *mut _ as usize;
+        let size=mem::size_of_val(tlsf);
+
+        assert!(addr>=start);
+        assert!(addr+size<=end);
+        assert!(addr-start<mem::align_of_val(tlsf));
+    }
+    #[test]
+    fn test_in_pool_alloc(){
+        let mut pool=[MaybeUninit::<u8>::uninit();65536];
+
+        let tlsf=Tlsf::<u32,u32,28,32,24>::new_in_pool(&mut pool).unwrap();
+
+        let metadata_end=tlsf as *mut _ as usize+mem::size_of_val(tlsf);
+
+        for size in [8,32,64,128,256,512,1024,2048,4096,8192]{
+            let layout=Layout::from_size_align(size,8).unwrap();
+            let ptr=tlsf.allocate(layout).unwrap();
+
+            assert!(ptr.as_ptr() as usize>=metadata_end);
+
+            unsafe{
+                ptr.as_ptr().write_bytes(0xAB,size);
+                tlsf.deallocate(ptr,layout.align());
+            }
+        }
+    }
+    #[test]
+    fn test_in_pool_too_small(){
+        let mut pool=[MaybeUninit::<u8>::uninit();1024];
+
+        let tlsf=Tlsf::<u32,u32,28,32,24>::new_in_pool(&mut pool);
+
+        assert!(tlsf.is_none());
     }
 }
