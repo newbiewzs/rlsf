@@ -406,7 +406,8 @@ macro_rules! gen_test {
                     if let Some((fl, _sl)) = TheTlsf::map_ceil(size) {
                         // The lower bound of `(fl, sl)` is not representable
                         // in `usize` - this should be why
-                        assert!(fl as u32 + super::GRANULARITY_LOG2 >= usize::BITS);
+                        let logical_fl=fl+TheTlsf::FL_OFFSET;
+                        assert!(logical_fl as u32+super::GRANULARITY_LOG2>=usize::BITS);
                     } else {
                         // `map_ceil_and_unmap` is `map_ceil` + infallible
                         // reverse mapping, and the suboperation `map_ceil`

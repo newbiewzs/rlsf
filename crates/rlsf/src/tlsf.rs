@@ -305,6 +305,37 @@ impl<'pool, FLBitmap: BinInteger, SLBitmap: BinInteger, const FLLEN: usize, cons
     }else{
         0
     };
+    #[inline]
+    fn required_rows(pool_size: usize)->usize{
+        if pool_size<=Self::SMALL_BLOCK_SIZE{
+            return 1;
+        }
+
+        let size=pool_size-1;
+        let fl=usize::BITS-GRANULARITY_LOG2-1-size.leading_zeros();
+
+        (fl as usize+1).saturating_sub(Self::FL_OFFSET)
+    }
+    #[inline]
+    fn required_metadata_size(rows: usize)->Option<usize>{
+        if rows==0 || rows>ROWS{
+            return None;
+        }
+
+        let fl_size=mem::size_of::<FLBitmap>();
+        let sl_size=mem::size_of::<SLBitmap>().checked_mul(rows)?;
+        let ptr_size=mem::size_of::<Option<NonNull<FreeBlockHdr>>>();
+
+        let align=mem::align_of::<Option<NonNull<FreeBlockHdr>>>();
+
+        let bitmap_size=fl_size.checked_add(sl_size)?;
+        let offset=bitmap_size.checked_add(align-1)?&!(align-1);
+
+        let list_size=rows.checked_mul(SLLEN)?.checked_mul(ptr_size)?;
+
+        offset.checked_add(list_size)
+    }
+
 
     /// Find the free block list to store a free block of the specified size.
     #[inline]
@@ -1828,5 +1859,39 @@ mod linear_mapping_tests {
         let tlsf=Tlsf::<u32,u32,28,32,24>::new_in_pool(&mut pool);
 
         assert!(tlsf.is_none());
+    }
+    #[test]
+    #[cfg(target_pointer_width="64")]
+    fn test_required_rows(){
+        assert_eq!(TestTlsf::required_rows(1024),1);
+        assert_eq!(TestTlsf::required_rows(2048),2);
+        assert_eq!(TestTlsf::required_rows(4096),3);
+        assert_eq!(TestTlsf::required_rows(65536),7);
+        assert_eq!(TestTlsf::required_rows(256*1024),9);
+        assert_eq!(TestTlsf::required_rows(1024*1024),11);
+        assert_eq!(TestTlsf::required_rows(16*1024*1024),15);
+        assert_eq!(TestTlsf::required_rows(1usize<<30),21);
+        assert_eq!(TestTlsf::required_rows(1usize<<33),24);
+    }
+    #[test]
+    #[cfg(target_pointer_width="64")]
+    fn test_required_metadata_size(){
+        assert_eq!(TestTlsf::required_metadata_size(7),Some(1824));
+        assert_eq!(TestTlsf::required_metadata_size(9),Some(2344));
+        assert_eq!(TestTlsf::required_metadata_size(11),Some(2864));
+        assert_eq!(TestTlsf::required_metadata_size(15),Some(3904));
+        assert_eq!(TestTlsf::required_metadata_size(19),Some(4944));
+        assert_eq!(TestTlsf::required_metadata_size(21),Some(5464));
+        assert_eq!(TestTlsf::required_metadata_size(24),Some(6248));
+    }
+    #[test]
+    #[cfg(target_pointer_width="64")]
+    fn test_required_rows_boundary(){
+        assert_eq!(TestTlsf::required_rows(65535),7);
+        assert_eq!(TestTlsf::required_rows(65536),7);
+        assert_eq!(TestTlsf::required_rows(65537),8);
+
+        assert_eq!(TestTlsf::required_metadata_size(0),None);
+        assert_eq!(TestTlsf::required_metadata_size(25),None);
     }
 }
