@@ -75,7 +75,68 @@ pub struct Tlsf<'pool, FLBitmap, SLBitmap, const FLLEN: usize, const SLLEN: usiz
     first_free: [[Option<NonNull<FreeBlockHdr>>; SLLEN]; ROWS],
     _phantom: PhantomData<&'pool ()>,
 }
+struct DynamicMetadata<'pool,const SLLEN: usize>{
+    fl_bitmap:&'pool mut u32,
+    sl_bitmap:&'pool mut [u32],
+    first_free:&'pool mut [[Option<NonNull<FreeBlockHdr>>;SLLEN]],
+}
+impl<'pool,const SLLEN: usize> DynamicMetadata<'pool,SLLEN>{
+    fn new(
+        pool:&'pool mut [MaybeUninit<u8>],
+        rows:usize
+    )->Option<(Self,&'pool mut [MaybeUninit<u8>])>{
+        if rows==0 || rows>32 || SLLEN==0 || SLLEN>32{
+            return None;
+        }
 
+        if !SLLEN.is_power_of_two(){
+            return None;
+        }
+
+        let start=pool.as_mut_ptr() as usize;
+        let align=mem::align_of::<Option<NonNull<FreeBlockHdr>>>()
+            .max(mem::align_of::<u32>());
+
+        let offset=start.wrapping_neg()&(align-1);
+
+        let bitmap_size=(rows+1)*mem::size_of::<u32>();
+        let list_offset=(bitmap_size+align-1)&!(align-1);
+
+        let list_size=rows*SLLEN*mem::size_of::<Option<NonNull<FreeBlockHdr>>>();
+        let total=offset.checked_add(list_offset)?.checked_add(list_size)?;
+
+        if total>pool.len(){
+            return None;
+        }
+
+        let (metadata,remaining)=pool.split_at_mut(total);
+
+        unsafe{
+            let base=metadata.as_mut_ptr().add(offset);
+
+            let fl_ptr=base.cast::<u32>();
+            fl_ptr.write(0);
+
+            let sl_ptr=fl_ptr.add(1);
+            sl_ptr.write_bytes(0,rows);
+
+            let list_ptr=base.add(list_offset)
+                .cast::<[Option<NonNull<FreeBlockHdr>>;SLLEN]>();
+
+            for i in 0..rows{
+                list_ptr.add(i).write([None;SLLEN]);
+            }
+
+            let result=Self{
+                fl_bitmap:&mut *fl_ptr,
+                sl_bitmap:core::slice::from_raw_parts_mut(sl_ptr,rows),
+                first_free:core::slice::from_raw_parts_mut(list_ptr,rows),
+            };
+
+            Some((result,remaining))
+        }
+    }
+}
 // Safety: All memory block headers directly or indirectly referenced by a
 //         particular instance of `Tlsf` are logically owned by that `Tlsf` and
 //         have no interior mutability, so these are safe.
@@ -1893,5 +1954,61 @@ mod linear_mapping_tests {
 
         assert_eq!(TestTlsf::required_metadata_size(0),None);
         assert_eq!(TestTlsf::required_metadata_size(25),None);
+    }
+    #[test]
+    fn test_dynamic_rows(){
+        let mut pool=[MaybeUninit::<u8>::uninit();65536];
+
+        let rows=TestTlsf::required_rows(pool.len());
+        let (metadata,_)=DynamicMetadata::<32>::new(&mut pool,rows).unwrap();
+
+        assert_eq!(metadata.sl_bitmap.len(),rows);
+        assert_eq!(metadata.first_free.len(),rows);
+        assert_eq!(*metadata.fl_bitmap,0);
+    }
+    #[test]
+    #[cfg(target_pointer_width="64")]
+    fn test_dynamic_metadata_size(){
+        let mut pool=[MaybeUninit::<u8>::uninit();65536];
+
+        let start=pool.as_mut_ptr() as usize;
+        let size=pool.len();
+        let rows=TestTlsf::required_rows(size);
+
+        let (_,remaining)=DynamicMetadata::<32>::new(&mut pool,rows).unwrap();
+
+        let offset=start.wrapping_neg()&7;
+        let used=size-remaining.len()-offset;
+
+        assert_eq!(used,1824);
+        assert_eq!(used,TestTlsf::required_metadata_size(rows).unwrap());
+    }
+    #[test]
+    fn test_dynamic_metadata_init(){
+        let mut pool=[MaybeUninit::<u8>::uninit();65536];
+
+        let (metadata,_)=DynamicMetadata::<32>::new(&mut pool,7).unwrap();
+
+        for i in 0..7{
+            assert_eq!(metadata.sl_bitmap[i],0);
+
+            for j in 0..32{
+                assert!(metadata.first_free[i][j].is_none());
+            }
+        }
+
+        *metadata.fl_bitmap=1;
+        metadata.sl_bitmap[0]=2;
+
+        assert_eq!(*metadata.fl_bitmap,1);
+        assert_eq!(metadata.sl_bitmap[0],2);
+    }
+    #[test]
+    fn test_dynamic_metadata_invalid(){
+        let mut pool=[MaybeUninit::<u8>::uninit();1024];
+
+        assert!(DynamicMetadata::<32>::new(&mut pool,0).is_none());
+        assert!(DynamicMetadata::<32>::new(&mut pool,33).is_none());
+        assert!(DynamicMetadata::<32>::new(&mut pool,24).is_none());
     }
 }
