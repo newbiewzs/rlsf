@@ -137,6 +137,342 @@ impl<'pool,const SLLEN: usize> DynamicMetadata<'pool,SLLEN>{
         }
     }
 }
+type BaseTlsf=Tlsf<'static,u32,u32,28,32,24>;
+
+pub struct DynamicTlsf<'pool>{
+    fl_bitmap:&'pool mut u32,
+    sl_bitmap:&'pool mut [u32],
+    first_free:&'pool mut [[Option<NonNull<FreeBlockHdr>>;32]],
+}
+impl<'pool> DynamicTlsf<'pool>{
+    pub fn new(pool:&'pool mut [MaybeUninit<u8>])->Option<Self>{
+        let rows=BaseTlsf::required_rows(pool.len());
+
+        if rows==0 || rows>24{
+            return None;
+        }
+
+        let (metadata,remaining)=DynamicMetadata::<32>::new(pool,rows)?;
+
+        let mut tlsf=Self{
+            fl_bitmap:metadata.fl_bitmap,
+            sl_bitmap:metadata.sl_bitmap,
+            first_free:metadata.first_free,
+        };
+
+        let start=remaining.as_mut_ptr() as *mut u8;
+        let offset=(start as usize).wrapping_neg()&(GRANULARITY-1);
+        let size=remaining.len().checked_sub(offset)?&!(GRANULARITY-1);
+
+        if size<GRANULARITY*2{
+            return None;
+        }
+
+        unsafe{
+            let ptr=start.add(offset);
+            let block=NonNull::new(ptr.cast::<FreeBlockHdr>())?;
+            let free_size=size-GRANULARITY;
+
+            *nn_field!(block,common)=BlockHdr{
+                size:free_size,
+                prev_phys_block:None,
+            };
+
+            let sentinel=BlockHdr::next_phys_block(
+                nn_field!(block,common)
+            ).cast::<UsedBlockHdr>();
+
+            *nn_field!(sentinel,common)=BlockHdr{
+                size:GRANULARITY|SIZE_USED|SIZE_SENTINEL,
+                prev_phys_block:Some(block.cast()),
+            };
+
+            tlsf.link_free_block(block,free_size);
+        }
+
+        Some(tlsf)
+    }
+    #[inline]
+    fn map_floor(size:usize)->Option<(usize,usize)>{
+        BaseTlsf::map_floor(size)
+    }
+
+    #[inline]
+    fn map_ceil(size:usize)->Option<(usize,usize)>{
+        BaseTlsf::map_ceil(size)
+    }
+
+    #[inline]
+    pub fn rows(&self)->usize{
+        self.sl_bitmap.len()
+    }
+
+    #[inline]
+    pub fn metadata_size(&self)->usize{
+        BaseTlsf::required_metadata_size(self.rows()).unwrap()
+    }
+    #[inline]
+    unsafe fn link_free_block(&mut self,block:NonNull<FreeBlockHdr>,size:usize){
+        let (fl,sl)=Self::map_floor(size).unwrap();
+
+        let first_free=&mut self.first_free[fl][sl];
+        let next_free=first_free.replace(block);
+
+        *nn_field!(block,next_free)=next_free;
+        *nn_field!(block,prev_free)=None;
+
+        if let Some(mut next_free)=next_free{
+            next_free.as_mut().prev_free=Some(block);
+        }
+
+        self.fl_bitmap.set_bit(fl as u32);
+        self.sl_bitmap[fl].set_bit(sl as u32);
+    }
+    #[inline]
+    unsafe fn unlink_free_block(&mut self,mut block:NonNull<FreeBlockHdr>,size:usize){
+        let next_free=block.as_mut().next_free;
+        let prev_free=block.as_mut().prev_free;
+
+        if let Some(mut next_free)=next_free{
+            next_free.as_mut().prev_free=prev_free;
+        }
+
+        if let Some(mut prev_free)=prev_free{
+            prev_free.as_mut().next_free=next_free;
+        }else{
+            let (fl,sl)=Self::map_floor(size).unwrap();
+
+            let first_free=&mut self.first_free[fl][sl];
+
+            debug_assert_eq!(*first_free,Some(block));
+
+            *first_free=next_free;
+
+            if next_free.is_none(){
+                self.sl_bitmap[fl].clear_bit(sl as u32);
+
+                if self.sl_bitmap[fl]==0{
+                    self.fl_bitmap.clear_bit(fl as u32);
+                }
+            }
+        }
+    }
+    #[inline]
+    fn search_suitable_free_block_list_for_allocation(
+        &self,
+        min_size:usize
+    )->Option<(usize,usize)>{
+        let (mut fl,mut sl)=Self::map_ceil(min_size)?;
+
+        if fl>=self.rows(){
+            return None;
+        }
+
+        sl=self.sl_bitmap[fl].bit_scan_forward(sl as u32) as usize;
+
+        if sl<32{
+            debug_assert!(self.sl_bitmap[fl].get_bit(sl as u32));
+            return Some((fl,sl));
+        }
+
+        fl=self.fl_bitmap.bit_scan_forward(fl as u32+1) as usize;
+
+        if fl>=self.rows(){
+            return None;
+        }
+
+        sl=self.sl_bitmap[fl].trailing_zeros() as usize;
+
+        if sl>=32{
+            return None;
+        }
+
+        Some((fl,sl))
+    }
+    pub fn allocate(&mut self, layout: Layout) -> Option<NonNull<u8>> {
+        unsafe {
+            // The extra bytes consumed by the header and padding.
+            //
+            // After choosing a free block, we need to adjust the payload's location
+            // to meet the alignment requirement. Every block is aligned to
+            // `GRANULARITY` bytes. `size_of::<UsedBlockHdr>` is `GRANULARITY / 2`
+            // bytes, so the address immediately following `UsedBlockHdr` is only
+            // aligned to `GRANULARITY / 2` bytes. Consequently, we need to insert
+            // a padding containing at most `max(align - GRANULARITY / 2, 0)` bytes.
+            let max_overhead =
+                layout.align().saturating_sub(GRANULARITY / 2) + mem::size_of::<UsedBlockHdr>();
+
+            // Search for a suitable free block
+            let search_size = layout.size().checked_add(max_overhead)?;
+            let search_size = search_size.checked_add(GRANULARITY - 1)? & !(GRANULARITY - 1);
+            let (fl, sl) = self.search_suitable_free_block_list_for_allocation(search_size)?;
+
+            // Get a free block: `block`
+            let first_free = self.first_free.get_unchecked_mut(fl).get_unchecked_mut(sl);
+            let block = first_free.unwrap_or_else(|| {
+                debug_assert!(false, "bitmap outdated");
+                // Safety: It's unreachable
+                unreachable_unchecked()
+            });
+            let mut next_phys_block = BlockHdr::next_phys_block(nn_field!(block, common));
+            let size_and_flags = block.as_ref().common.size;
+            let size = size_and_flags /* size_and_flags & SIZE_SIZE_MASK */;
+            debug_assert_eq!(size, size_and_flags & SIZE_SIZE_MASK);
+
+            debug_assert!(size >= search_size);
+
+            // Unlink the free block. We are not using `unlink_free_block` because
+            // we already know `(fl, sl)` and that `block.prev_free` is `None`.
+            *first_free = block.as_ref().next_free;
+            if let Some(mut next_free) = *first_free {
+                next_free.as_mut().prev_free = None;
+            } else {
+                // The free list is now empty - update the bitmap
+                let sl_bitmap = self.sl_bitmap.get_unchecked_mut(fl);
+                sl_bitmap.clear_bit(sl as u32);
+                if *sl_bitmap == 0  {
+                    self.fl_bitmap.clear_bit(fl as u32);
+                }
+            }
+
+            // Decide the starting address of the payload
+            let unaligned_ptr =
+                (block.as_ptr() as *mut u8).wrapping_add(mem::size_of::<UsedBlockHdr>());
+            let ptr = NonNull::new_unchecked(round_up(unaligned_ptr, layout.align()));
+
+            if layout.align() < GRANULARITY {
+                debug_assert_eq!(unaligned_ptr, ptr.as_ptr());
+            } else {
+                debug_assert_ne!(unaligned_ptr, ptr.as_ptr());
+            }
+
+            // Calculate the actual overhead and the final block size of the
+            // used block being created here
+            let overhead = ptr.as_ptr() as usize - block.as_ptr() as usize;
+            debug_assert!(overhead <= max_overhead);
+
+            let new_size = overhead + layout.size();
+            let new_size = (new_size + GRANULARITY - 1) & !(GRANULARITY - 1);
+            debug_assert!(new_size <= search_size);
+
+            if new_size == size {
+                // The allocation completely fills this free block.
+                // Updating `next_phys_block.prev_phys_block` is unnecessary in this
+                // case because it's still supposed to point to `block`.
+            } else {
+                // The allocation partially fills this free block. Create a new
+                // free block header at `block + new_size..block + size`
+                // of length (`new_free_block_size`).
+                let new_free_block: NonNull<FreeBlockHdr> =
+                    NonNull::new_unchecked(block.cast::<u8>().as_ptr().add(new_size)).cast();
+                let new_free_block_size = size - new_size;
+
+                // Update `next_phys_block.prev_phys_block` to point to this new
+                // free block
+                // Invariant: No two adjacent free blocks
+                debug_assert!((next_phys_block.as_ref().size & SIZE_USED) != 0);
+                next_phys_block.as_mut().prev_phys_block = Some(new_free_block.cast());
+
+                // Create the new free block header
+                *nn_field!(new_free_block, common) = BlockHdr {
+                    size: new_free_block_size,
+                    prev_phys_block: Some(block.cast()),
+                };
+                self.link_free_block(new_free_block, new_free_block_size);
+            }
+
+            // Turn `block` into a used memory block and initialize the used block
+            // header. `prev_phys_block` is already set.
+            let mut block = block.cast::<UsedBlockHdr>();
+            block.as_mut().common.size = new_size | SIZE_USED;
+
+            // Place a `UsedBlockPad` (used by `used_block_hdr_for_allocation`)
+            if layout.align() >= GRANULARITY {
+                (*UsedBlockPad::get_for_allocation(ptr)).block_hdr = block;
+            }
+
+            Some(ptr)
+        }
+    }
+    #[inline]
+    pub unsafe fn deallocate(&mut self,ptr:NonNull<u8>,align:usize){
+        let block=BaseTlsf::used_block_hdr_for_allocation(ptr,align)
+            .cast::<BlockHdr>();
+
+        self.deallocate_block(block);
+    }
+    unsafe fn deallocate_block(&mut self, mut block: NonNull<BlockHdr>) {
+        let mut size = block.as_ref().size & !SIZE_USED;
+        debug_assert!((block.as_ref().size & SIZE_USED) != 0);
+
+        // This variable tracks whose `prev_phys_block` we should update.
+        let mut new_next_phys_block;
+
+        // Merge the created hole with the next block if the next block is a
+        // free block
+        // Safety: `block.common` should be fully up-to-date and valid
+        let next_phys_block = BlockHdr::next_phys_block(block.as_ptr());
+        let next_phys_block_size_and_flags = next_phys_block.as_ref().size;
+        if (next_phys_block_size_and_flags & SIZE_USED) == 0 {
+            let next_phys_block_size = next_phys_block_size_and_flags;
+            debug_assert_eq!(
+                next_phys_block_size_and_flags & SIZE_SIZE_MASK,
+                next_phys_block_size
+            );
+
+            // It's coalescable. Add its size to `size`.
+            size += next_phys_block_size;
+
+            // Safety: `next_phys_block` is a free block and therefore is not a
+            // sentinel block
+            new_next_phys_block = BlockHdr::next_phys_block(next_phys_block.as_ptr());
+
+            // Unlink `next_phys_block`.
+            self.unlink_free_block(next_phys_block.cast(), next_phys_block_size);
+        } else {
+            new_next_phys_block = next_phys_block;
+        }
+
+        // Merge with the previous block if it's a free block.
+        if let Some(prev_phys_block) = block.as_ref().prev_phys_block {
+            let prev_phys_block_size_and_flags = prev_phys_block.as_ref().size;
+
+            if (prev_phys_block_size_and_flags & SIZE_USED) == 0 {
+                let prev_phys_block_size = prev_phys_block_size_and_flags;
+                debug_assert_eq!(
+                    prev_phys_block_size_and_flags & SIZE_SIZE_MASK,
+                    prev_phys_block_size
+                );
+
+                // It's coalescable. Add its size to `size`.
+                size += prev_phys_block_size;
+
+                // Unlink `prev_phys_block`.
+                self.unlink_free_block(prev_phys_block.cast(), prev_phys_block_size);
+
+                // Move `block` to where `prev_phys_block` is located. By doing
+                // this, `block` will implicitly inherit `prev_phys_block.
+                // as_ref().prev_phys_block`.
+                block = prev_phys_block;
+            }
+        }
+
+        // Write the new free block's size and flags.
+        debug_assert!((size & SIZE_USED) == 0);
+        block.as_mut().size = size;
+
+        // Link this free block to the corresponding free list
+        let block = block.cast::<FreeBlockHdr>();
+        self.link_free_block(block, size);
+
+        // Link `new_next_phys_block.prev_phys_block` to `block`
+        debug_assert_eq!(
+            new_next_phys_block,
+            BlockHdr::next_phys_block(nn_field!(block, common))
+        );
+        new_next_phys_block.as_mut().prev_phys_block = Some(block.cast());
+    }
+}
 // Safety: All memory block headers directly or indirectly referenced by a
 //         particular instance of `Tlsf` are logically owned by that `Tlsf` and
 //         have no interior mutability, so these are safe.
@@ -1766,6 +2102,8 @@ impl BlockInfo<'_> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
 mod linear_mapping_tests {
     use super::*;
 
@@ -2010,5 +2348,98 @@ mod linear_mapping_tests {
         assert!(DynamicMetadata::<32>::new(&mut pool,0).is_none());
         assert!(DynamicMetadata::<32>::new(&mut pool,33).is_none());
         assert!(DynamicMetadata::<32>::new(&mut pool,24).is_none());
+    }
+    #[test]
+    #[cfg(target_pointer_width="64")]
+    fn test_dynamic_tlsf_init(){
+        let mut pool=[MaybeUninit::<u8>::uninit();65536];
+
+        let tlsf=DynamicTlsf::new(&mut pool).unwrap();
+
+        assert_eq!(tlsf.rows(),7);
+        assert_eq!(tlsf.metadata_size(),1824);
+    }
+    #[test]
+    fn test_dynamic_tlsf_alloc(){
+        let mut pool=[MaybeUninit::<u8>::uninit();65536];
+        let mut tlsf=DynamicTlsf::new(&mut pool).unwrap();
+
+        for size in [8,32,64,128,256,512,992,1024,2048,4096,8192]{
+            let layout=Layout::from_size_align(size,8).unwrap();
+            let ptr=tlsf.allocate(layout).unwrap();
+
+            unsafe{
+                ptr.as_ptr().write_bytes(0xAB,size);
+                tlsf.deallocate(ptr,layout.align());
+            }
+        }
+    }
+    #[test]
+    fn test_dynamic_tlsf_coalesce(){
+        let mut pool=[MaybeUninit::<u8>::uninit();65536];
+        let mut tlsf=DynamicTlsf::new(&mut pool).unwrap();
+
+        let layout=Layout::from_size_align(16000,8).unwrap();
+
+        let a=tlsf.allocate(layout).unwrap();
+        let b=tlsf.allocate(layout).unwrap();
+        let c=tlsf.allocate(layout).unwrap();
+
+        unsafe{
+            tlsf.deallocate(a,8);
+            tlsf.deallocate(c,8);
+            tlsf.deallocate(b,8);
+        }
+
+        let large=Layout::from_size_align(60000,8).unwrap();
+        let ptr=tlsf.allocate(large).unwrap();
+
+        unsafe{
+            tlsf.deallocate(ptr,8);
+        }
+    }
+    #[test]
+    fn test_dynamic_tlsf_oom(){
+        let mut pool=[MaybeUninit::<u8>::uninit();65536];
+        let mut tlsf=DynamicTlsf::new(&mut pool).unwrap();
+
+        let layout=Layout::from_size_align(1024*1024,8).unwrap();
+
+        assert!(tlsf.allocate(layout).is_none());
+    }
+    #[test]
+    fn test_dynamic_tlsf_alignment(){
+        let mut pool=[MaybeUninit::<u8>::uninit();65536];
+        let mut tlsf=DynamicTlsf::new(&mut pool).unwrap();
+
+        for align in [1,2,4,8,16,32,64,128,256,512,1024,4096]{
+            let layout=Layout::from_size_align(128,align).unwrap();
+            let ptr=tlsf.allocate(layout).unwrap();
+
+            assert_eq!(ptr.as_ptr() as usize%align,0);
+
+            unsafe{
+                tlsf.deallocate(ptr,align);
+            }
+        }
+    }
+    #[test]
+    #[cfg(target_pointer_width="64")]
+    fn test_dynamic_tlsf_capacity(){
+        let mut pool1=[MaybeUninit::<u8>::uninit();65536];
+        let mut pool2=[MaybeUninit::<u8>::uninit();65536];
+
+        let fixed=Tlsf::<u32,u32,28,32,24>::new_in_pool(&mut pool1).unwrap();
+        let mut dynamic=DynamicTlsf::new(&mut pool2).unwrap();
+
+        let layout=Layout::from_size_align(61000,8).unwrap();
+
+        assert!(fixed.allocate(layout).is_none());
+
+        let ptr=dynamic.allocate(layout).unwrap();
+
+        unsafe{
+            dynamic.deallocate(ptr,8);
+        }
     }
 }
