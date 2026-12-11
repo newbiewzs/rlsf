@@ -137,22 +137,23 @@ impl<'pool,const SLLEN: usize> DynamicMetadata<'pool,SLLEN>{
         }
     }
 }
-type BaseTlsf=Tlsf<'static,u32,u32,28,32,24>;
+type BaseTlsf<const SLLEN:usize>=Tlsf<'static,u32,u32,28,SLLEN,28>;
 
-pub struct DynamicTlsf<'pool>{
+pub struct DynamicCore<'pool,const SLLEN:usize>{
     fl_bitmap:&'pool mut u32,
     sl_bitmap:&'pool mut [u32],
-    first_free:&'pool mut [[Option<NonNull<FreeBlockHdr>>;32]],
+    first_free:&'pool mut [[Option<NonNull<FreeBlockHdr>>;SLLEN]],
 }
-impl<'pool> DynamicTlsf<'pool>{
-    pub fn new(pool:&'pool mut [MaybeUninit<u8>])->Option<Self>{
-        let rows=BaseTlsf::required_rows(pool.len());
+impl<'pool,const SLLEN:usize> DynamicCore<'pool,SLLEN>{
+    fn new(pool:&'pool mut [MaybeUninit<u8>])->Option<Self>{
+        let rows=BaseTlsf::<SLLEN>::required_rows(pool.len());
+        let max_rows=28-BaseTlsf::<SLLEN>::FL_OFFSET;
 
-        if rows==0 || rows>24{
+        if rows==0 || rows>max_rows{
             return None;
         }
 
-        let (metadata,remaining)=DynamicMetadata::<32>::new(pool,rows)?;
+        let (metadata,remaining)=DynamicMetadata::<SLLEN>::new(pool,rows)?;
 
         let mut tlsf=Self{
             fl_bitmap:metadata.fl_bitmap,
@@ -194,12 +195,12 @@ impl<'pool> DynamicTlsf<'pool>{
     }
     #[inline]
     fn map_floor(size:usize)->Option<(usize,usize)>{
-        BaseTlsf::map_floor(size)
+        BaseTlsf::<SLLEN>::map_floor(size)
     }
 
     #[inline]
     fn map_ceil(size:usize)->Option<(usize,usize)>{
-        BaseTlsf::map_ceil(size)
+        BaseTlsf::<SLLEN>::map_ceil(size)
     }
 
     #[inline]
@@ -209,7 +210,7 @@ impl<'pool> DynamicTlsf<'pool>{
 
     #[inline]
     pub fn metadata_size(&self)->usize{
-        BaseTlsf::required_metadata_size(self.rows()).unwrap()
+        BaseTlsf::<SLLEN>::required_metadata_size(self.rows()).unwrap()
     }
     #[inline]
     unsafe fn link_free_block(&mut self,block:NonNull<FreeBlockHdr>,size:usize){
@@ -270,7 +271,7 @@ impl<'pool> DynamicTlsf<'pool>{
 
         sl=self.sl_bitmap[fl].bit_scan_forward(sl as u32) as usize;
 
-        if sl<32{
+        if sl<SLLEN{
             debug_assert!(self.sl_bitmap[fl].get_bit(sl as u32));
             return Some((fl,sl));
         }
@@ -283,7 +284,7 @@ impl<'pool> DynamicTlsf<'pool>{
 
         sl=self.sl_bitmap[fl].trailing_zeros() as usize;
 
-        if sl>=32{
+        if sl>=SLLEN{
             return None;
         }
 
@@ -396,7 +397,7 @@ impl<'pool> DynamicTlsf<'pool>{
     }
     #[inline]
     pub unsafe fn deallocate(&mut self,ptr:NonNull<u8>,align:usize){
-        let block=BaseTlsf::used_block_hdr_for_allocation(ptr,align)
+        let block=BaseTlsf::<SLLEN>::used_block_hdr_for_allocation(ptr,align)
             .cast::<BlockHdr>();
 
         self.deallocate_block(block);
@@ -473,6 +474,75 @@ impl<'pool> DynamicTlsf<'pool>{
         new_next_phys_block.as_mut().prev_phys_block = Some(block.cast());
     }
 }
+pub enum DynamicTlsf<'pool>{
+    Sli3(DynamicCore<'pool,8>),
+    Sli4(DynamicCore<'pool,16>),
+    Sli5(DynamicCore<'pool,32>),
+}
+
+impl<'pool> DynamicTlsf<'pool>{
+    pub fn new(pool:&'pool mut [MaybeUninit<u8>])->Option<Self>{
+        Self::new_with_sli(pool,5)
+    }
+
+    pub fn new_with_sli(
+        pool:&'pool mut [MaybeUninit<u8>],
+        sli:usize
+    )->Option<Self>{
+        match sli{
+            3=>Some(Self::Sli3(DynamicCore::<8>::new(pool)?)),
+            4=>Some(Self::Sli4(DynamicCore::<16>::new(pool)?)),
+            5=>Some(Self::Sli5(DynamicCore::<32>::new(pool)?)),
+            _=>None,
+        }
+    }
+
+    #[inline]
+    pub fn rows(&self)->usize{
+        match self{
+            Self::Sli3(x)=>x.rows(),
+            Self::Sli4(x)=>x.rows(),
+            Self::Sli5(x)=>x.rows(),
+        }
+    }
+
+    #[inline]
+    pub fn metadata_size(&self)->usize{
+        match self{
+            Self::Sli3(x)=>x.metadata_size(),
+            Self::Sli4(x)=>x.metadata_size(),
+            Self::Sli5(x)=>x.metadata_size(),
+        }
+    }
+
+    #[inline]
+    pub fn sli(&self)->usize{
+        match self{
+            Self::Sli3(_)=>3,
+            Self::Sli4(_)=>4,
+            Self::Sli5(_)=>5,
+        }
+    }
+
+    #[inline]
+    pub fn allocate(&mut self,layout:Layout)->Option<NonNull<u8>>{
+        match self{
+            Self::Sli3(x)=>x.allocate(layout),
+            Self::Sli4(x)=>x.allocate(layout),
+            Self::Sli5(x)=>x.allocate(layout),
+        }
+    }
+
+    #[inline]
+    pub unsafe fn deallocate(&mut self,ptr:NonNull<u8>,align:usize){
+        match self{
+            Self::Sli3(x)=>x.deallocate(ptr,align),
+            Self::Sli4(x)=>x.deallocate(ptr,align),
+            Self::Sli5(x)=>x.deallocate(ptr,align),
+        }
+    }
+}
+
 // Safety: All memory block headers directly or indirectly referenced by a
 //         particular instance of `Tlsf` are logically owned by that `Tlsf` and
 //         have no interior mutability, so these are safe.
@@ -2440,6 +2510,89 @@ mod linear_mapping_tests {
 
         unsafe{
             dynamic.deallocate(ptr,8);
+        }
+    }
+    #[test]
+    fn test_sli_config(){
+        for sli in [3,4,5]{
+            let mut pool=[MaybeUninit::<u8>::uninit();65536];
+            let tlsf=DynamicTlsf::new_with_sli(&mut pool,sli).unwrap();
+
+            assert_eq!(tlsf.sli(),sli);
+        }
+    }
+    #[test]
+    #[cfg(target_pointer_width="64")]
+    fn test_sli_metadata(){
+        let mut pool1=[MaybeUninit::<u8>::uninit();65536];
+        let mut pool2=[MaybeUninit::<u8>::uninit();65536];
+        let mut pool3=[MaybeUninit::<u8>::uninit();65536];
+
+        let a=DynamicTlsf::new_with_sli(&mut pool1,3).unwrap();
+        let b=DynamicTlsf::new_with_sli(&mut pool2,4).unwrap();
+        let c=DynamicTlsf::new_with_sli(&mut pool3,5).unwrap();
+
+        assert_eq!(a.rows(),9);
+        assert_eq!(b.rows(),8);
+        assert_eq!(c.rows(),7);
+
+        assert_eq!(a.metadata_size(),616);
+        assert_eq!(b.metadata_size(),1064);
+        assert_eq!(c.metadata_size(),1824);
+    }
+    #[test]
+    fn test_sli_alloc(){
+        for sli in [3,4,5]{
+            let mut pool=[MaybeUninit::<u8>::uninit();65536];
+            let mut tlsf=DynamicTlsf::new_with_sli(&mut pool,sli).unwrap();
+
+            for size in [8,32,64,128,224,256,288,480,512,544,992,1024,2048,8192]{
+                for align in [8,16,32,64,256,4096]{
+                    let layout=Layout::from_size_align(size,align).unwrap();
+                    let ptr=tlsf.allocate(layout).unwrap();
+
+                    assert_eq!(ptr.as_ptr() as usize%align,0);
+
+                    unsafe{
+                        ptr.as_ptr().write_bytes(0xAB,size);
+                        tlsf.deallocate(ptr,align);
+                    }
+                }
+            }
+        }
+    }
+    #[test]
+    fn test_sli_coalesce(){
+        for sli in [3,4,5]{
+            let mut pool=[MaybeUninit::<u8>::uninit();65536];
+            let mut tlsf=DynamicTlsf::new_with_sli(&mut pool,sli).unwrap();
+
+            let layout=Layout::from_size_align(16000,8).unwrap();
+
+            let a=tlsf.allocate(layout).unwrap();
+            let b=tlsf.allocate(layout).unwrap();
+            let c=tlsf.allocate(layout).unwrap();
+
+            unsafe{
+                tlsf.deallocate(a,8);
+                tlsf.deallocate(c,8);
+                tlsf.deallocate(b,8);
+            }
+
+            let large=Layout::from_size_align(56000,8).unwrap();
+            let ptr=tlsf.allocate(large).unwrap();
+
+            unsafe{
+                tlsf.deallocate(ptr,8);
+            }
+        }
+    }
+    #[test]
+    fn test_sli_invalid(){
+        let mut pool=[MaybeUninit::<u8>::uninit();65536];
+
+        for sli in [0,1,2,6,7,8]{
+            assert!(DynamicTlsf::new_with_sli(&mut pool,sli).is_none());
         }
     }
 }
