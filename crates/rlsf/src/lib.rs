@@ -14,7 +14,7 @@ pub mod int;
 mod tlsf;
 pub use self::{
     flex::*,
-    tlsf::{Tlsf, GRANULARITY},
+    tlsf::{Tlsf, DynamicTlsf, GRANULARITY},
 };
 #[cfg(feature = "unstable")]
 pub use tlsf::BlockInfo;
