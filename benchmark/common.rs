@@ -4,8 +4,13 @@ use std::ptr::NonNull;
 use std::time::Instant;
 
 const POOL_SIZE:usize=16*1024*1024;
+#[cfg(not(bench_b2))]
 const WARMUP:usize=10000;
+
+#[cfg(not(bench_b2))]
 const REPEAT:usize=200000;
+
+#[cfg(not(bench_b2))]
 const ROUNDS:usize=15;
 
 trait Allocator{
@@ -13,6 +18,7 @@ trait Allocator{
     unsafe fn free(&mut self,ptr:NonNull<u8>,align:usize);
 }
 
+#[cfg(not(bench_b2))]
 #[inline(never)]
 fn run<A:Allocator>(allocator:&mut A,layout:Layout,n:usize)->usize{
     let mut checksum=0usize;
@@ -30,6 +36,7 @@ fn run<A:Allocator>(allocator:&mut A,layout:Layout,n:usize)->usize{
     checksum
 }
 
+#[cfg(not(bench_b2))]
 fn benchmark<A:Allocator>(name:&str,allocator:&mut A){
     let sizes=[
         8,16,32,64,128,256,512,
