@@ -929,6 +929,7 @@ impl<'pool, FLBitmap: BinInteger, SLBitmap: BinInteger, const FLLEN: usize, cons
         *nn_field!(block, prev_free) = None;
         if let Some(mut next_free) = next_free {
             next_free.as_mut().prev_free = Some(block);
+            return;
         }
 
         self.fl_bitmap.set_bit(fl as u32);
