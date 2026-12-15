@@ -810,13 +810,16 @@ impl<'pool, FLBitmap: BinInteger, SLBitmap: BinInteger, const FLLEN: usize, cons
         debug_assert!(size >= GRANULARITY);
         debug_assert!(size % GRANULARITY == 0);
 
+        if size<Self::SMALL_BLOCK_SIZE{
+            if (FLLEN as u32)<Self::SLI && Self::MAX_POOL_SIZE.map_or(false,|limit| size>=limit){
+                return None;
+            }
+            return Some((0,size/GRANULARITY));
+        }
+
         let fl = usize::BITS - GRANULARITY_LOG2 - 1 - size.leading_zeros();
         if fl as usize >= FLLEN {
             return None;
-        }
-
-        if size < Self::SMALL_BLOCK_SIZE {
-            return Some((0, size / GRANULARITY));
         }
 
         let sl = size.rotate_right(
@@ -835,17 +838,15 @@ impl<'pool, FLBitmap: BinInteger, SLBitmap: BinInteger, const FLLEN: usize, cons
         debug_assert!(size >= GRANULARITY);
         debug_assert!(size % GRANULARITY == 0);
 
-        let mut fl = usize::BITS - GRANULARITY_LOG2 - 1 - size.leading_zeros();
-
-        // Linear mapping for small blocks.
-        if size < Self::SMALL_BLOCK_SIZE {
-            if fl as usize >= FLLEN {
+        if size<Self::SMALL_BLOCK_SIZE{
+            if (FLLEN as u32)<Self::SLI && Self::MAX_POOL_SIZE.map_or(false,|limit| size>=limit){
                 return None;
             }
-            return Some((0, size / GRANULARITY));
+            return Some((0,size/GRANULARITY));
         }
 
-        // Original logarithmic mapping for large blocks.
+        let mut fl = usize::BITS - GRANULARITY_LOG2 - 1 - size.leading_zeros();
+
         let mut sl = size.rotate_right(
             (fl + GRANULARITY_LOG2).wrapping_sub(Self::SLI)
         );
@@ -1319,6 +1320,7 @@ impl<'pool, FLBitmap: BinInteger, SLBitmap: BinInteger, const FLLEN: usize, cons
     /// # Time Complexity
     ///
     /// This method will complete in constant time.
+    #[inline]
     pub fn allocate(&mut self, layout: Layout) -> Option<NonNull<u8>> {
         unsafe {
             // The extra bytes consumed by the header and padding.
@@ -1548,6 +1550,7 @@ impl<'pool, FLBitmap: BinInteger, SLBitmap: BinInteger, const FLLEN: usize, cons
     ///  - The memory block must have been allocated with the same alignment
     ///    ([`Layout::align`]) as `align`.
     ///
+    #[inline]
     pub unsafe fn deallocate(&mut self, ptr: NonNull<u8>, align: usize) {
         // Safety: `ptr` is a previously allocated memory block with the same
         //         alignment as `align`. This is upheld by the caller.
