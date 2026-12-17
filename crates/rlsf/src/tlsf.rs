@@ -1353,6 +1353,26 @@ impl<'pool, FLBitmap: BinInteger, SLBitmap: BinInteger, const FLLEN: usize, cons
 
             debug_assert!(size >= search_size);
 
+            // XOR below the bin width leaves the exponent and the SLI bits unchanged.
+            // Only replace a singleton, so no other free links need to be repaired.
+            let rest=size-search_size;
+            if layout.align()<=GRANULARITY/2 && (size^rest)<=(size>>(Self::SLI+1))
+                && block.as_ref().next_free.is_none(){
+                debug_assert_eq!(Self::map_floor(rest),Some((fl,sl)));
+                let tail=NonNull::new_unchecked(block.as_ptr().cast::<u8>()
+                    .add(search_size).cast::<FreeBlockHdr>());
+                tail.as_ptr().write(FreeBlockHdr{
+                    common:BlockHdr{size:rest,prev_phys_block:Some(block.cast())},
+                    prev_free:None,next_free:None,
+                });
+                *first_free=Some(tail);
+                next_phys_block.as_mut().prev_phys_block=Some(tail.cast());
+                (*block.as_ptr()).common.size=search_size|SIZE_USED;
+                return Some(NonNull::new_unchecked(
+                    block.as_ptr().cast::<u8>().add(mem::size_of::<UsedBlockHdr>())
+                ));
+            }
+
             // Unlink the free block. We are not using `unlink_free_block` because
             // we already know `(fl, sl)` and that `block.prev_free` is `None`.
             *first_free = block.as_ref().next_free;
@@ -1606,6 +1626,25 @@ impl<'pool, FLBitmap: BinInteger, SLBitmap: BinInteger, const FLLEN: usize, cons
             // Safety: `next_phys_block` is a free block and therefore is not a
             // sentinel block
             new_next_phys_block = BlockHdr::next_phys_block(next_phys_block.as_ptr());
+
+            // Reverse a same-bin split at the start of a pool, with no left neighbor.
+            if block.as_ref().prev_phys_block.is_none()
+                && (size^next_phys_block_size)<=(size>>(Self::SLI+1)){
+                let right=next_phys_block.cast::<FreeBlockHdr>();
+                if right.as_ref().prev_free.is_none() && right.as_ref().next_free.is_none(){
+                    let (fl,sl)=Self::map_floor(size).unwrap();
+                    debug_assert_eq!(Self::map_floor(next_phys_block_size),Some((fl,sl)));
+                    debug_assert_eq!(self.first_free[fl][sl],Some(right));
+                    let head=block.cast::<FreeBlockHdr>();
+                    head.as_ptr().write(FreeBlockHdr{
+                        common:BlockHdr{size,prev_phys_block:None},
+                        prev_free:None,next_free:None,
+                    });
+                    self.first_free[fl][sl]=Some(head);
+                    new_next_phys_block.as_mut().prev_phys_block=Some(block);
+                    return;
+                }
+            }
 
             // Unlink `next_phys_block`.
             self.unlink_free_block(next_phys_block.cast(), next_phys_block_size);
